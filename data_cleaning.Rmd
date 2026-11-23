@@ -21,6 +21,10 @@ graffiti <- read_excel("graffiti.xlsx")
 
 ## Clean data
 
+Crime data: We keep commercial break-and-enter incidents from 2018–2025 to match the research scope. All original columns are retained for later date checks, spatial matching, and model controls. The 2025 data cover only part of the year.
+
+Graffiti data: We split geo_point_2d into numeric latitude and longitude for spatial matching and remove the redundant Geom column. We retain all rows, graffiti counts, and local-area labels to preserve the original information needed for analysis.
+
 ```{r clean-data}
 crime_clean <- crime |>
   filter(
