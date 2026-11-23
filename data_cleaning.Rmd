@@ -1,0 +1,46 @@
+---
+title: "Vancouver Graffiti and Break-ins: Data Cleaning"
+author: "Zheyu Su"
+output: html_document
+---
+
+## Setup
+
+```{r setup, include=FALSE}
+library(readxl)
+library(writexl)
+library(tidyverse)
+```
+
+## Load data
+
+```{r load-data}
+crime <- read.csv("crimedata_csv_AllNeighbourhoods_AllYears.csv")
+graffiti <- read_excel("graffiti.xlsx")
+```
+
+## Clean data
+
+```{r clean-data}
+crime_clean <- crime |>
+  filter(
+    TYPE == "Break and Enter Commercial",
+    YEAR >= 2018,
+    YEAR <= 2025
+  )
+
+graffiti_clean <- graffiti |>
+  separate(geo_point_2d, into = c("lat", "lon"), sep = ",") |>
+  mutate(
+    lat = as.numeric(lat),
+    lon = as.numeric(lon)
+  ) |>
+  select(COUNT, `Geo Local Area`, lat, lon)
+```
+
+## Output
+
+```{r output}
+write.csv(crime_clean, "crime_clean.csv", row.names = FALSE)
+write_xlsx(graffiti_clean, "graffiti_clean.xlsx")
+```
