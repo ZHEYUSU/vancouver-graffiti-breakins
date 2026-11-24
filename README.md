@@ -45,7 +45,7 @@ flowchart TD
     J --> K["Robust and clustered SE"]
 ```
 
-The first four specifications progressively build the main OLS specification. The Day–Night interaction examines heterogeneity by time of day, while the logistic model studies the probability that any commercial break-in occurs. Regression diagnostics, White's test, and Cook's distance are used to assess the main specification. Ordinary, heteroskedasticity-robust, and neighbourhood-clustered standard errors are compared to evaluate the robustness of the main finding.
+The first four specifications progressively build the main OLS specification. The Day–Night interaction examines heterogeneity by time of day, while the logistic model studies the probability that any commercial break-in occurs. Regression diagnostics, a simplified White's test, and Cook's distance are used to assess the main specification. Ordinary, heteroskedasticity-robust, and neighbourhood-clustered standard errors are compared to evaluate the robustness of the main finding.
 
 ## Key Findings
 
