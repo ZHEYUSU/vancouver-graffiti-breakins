@@ -1,0 +1,457 @@
+---
+title: "Vancouver Graffiti and Commercial Break-ins"
+author: "Zheyu Su"
+output: html_document
+---
+
+## Research Question
+
+Within Vancouver neighbourhoods, do hundred-blocks with more nearby graffiti tend to experience more commercial break-ins between 2018 and 2024? We further examine whether this relationship differs between daytime and nighttime and whether graffiti is associated with the probability of at least one commercial break-in occurring in a block-year.
+
+```{r setup, include=FALSE}
+packages <- c("readxl", "tidyverse", "sf", "knitr",
+              "broom", "sandwich", "lmtest", "modelsummary")
+
+invisible(lapply(packages, library, character.only = TRUE))
+```
+
+## Load data
+
+We load the cleaned crime and graffiti datasets prepared in `data_cleaning.Rmd`.
+
+```{r load-data}
+crime <- read.csv("crime_clean.csv") |>
+  filter(YEAR >= 2018, YEAR <= 2024)
+graffiti <- read_excel("graffiti_clean.xlsx")
+```
+
+## Count incidents and calculate block centroids
+
+We use complete years from 2018 to 2024. For blocks observed during this period, we treat missing years as zero recorded incidents, assuming consistent data coverage. Blocks that never appear in the crime data are not added.
+
+```{r block-centroids}
+# Count total, daytime and nighttime incidents for each block-year.
+# Missing hours are excluded from day/night counts only.
+# Day: 06:00–17:59; Night: 18:00–05:59.
+crime_block <- crime |>
+  group_by(HUNDRED_BLOCK, NEIGHBOURHOOD, YEAR) |>
+  summarise(be_count = n(), 
+            day_count = sum(HOUR >= 6 & HOUR < 18, na.rm = TRUE),
+            night_count = sum(HOUR < 6 | HOUR >= 18, na.rm = TRUE),
+            .groups = "drop") |>
+  complete(
+    nesting(HUNDRED_BLOCK, NEIGHBOURHOOD),
+    YEAR = 2018:2024,
+    fill = list(be_count = 0, day_count = 0, night_count = 0)
+  )
+
+# Use one mean location per block, including years with no incidents.
+block_centroids <- crime |>
+  group_by(HUNDRED_BLOCK, NEIGHBOURHOOD) |>
+  summarise(
+    X_centroid = mean(X),
+    Y_centroid = mean(Y),
+    .groups = "drop"
+  )
+
+crime_block <- crime_block |>
+  left_join(block_centroids, by = c("HUNDRED_BLOCK", "NEIGHBOURHOOD"))
+
+# Crime: VPD specifies UTM Zone 10 but not the datum. We assume NAD83 and use EPSG:26910 (UTM Zone 10N, metres).
+crime_sf <- st_as_sf(crime_block, coords = c("X_centroid", "Y_centroid"),
+                     crs = 26910)
+
+# Graffiti: longitude/latitude are provided, but we have not verified the source datum; we assume WGS 84 (EPSG:4326).
+# Convert graffiti to the same assumed CRS as crime for spatial matching.
+graffiti_sf <- st_as_sf(graffiti, coords = c("lon", "lat"), crs = 4326) |>
+  st_transform(26910)
+```
+
+## Draw buffers and count nearby graffiti
+
+```{r}
+r = 150
+
+# We draw a 150-metre buffer using the same representative point for each block across years.
+crime_buffers <- st_buffer(crime_sf, dist = r)
+
+# We match each buffer with the graffiti points inside it.
+buf_join <- st_join(crime_buffers, graffiti_sf, join = st_contains)
+
+# We add up COUNT, since one graffiti record can represent more than one graffito.
+# We keep each block-year buffer separate; all years use the same graffiti snapshot.
+graffiti_block <- buf_join |>
+  st_drop_geometry() |>
+  group_by(HUNDRED_BLOCK, NEIGHBOURHOOD, YEAR) |>
+  summarise(graffiti_count = sum(COUNT, na.rm = TRUE),
+    .groups = "drop")
+```
+
+## Merge crime and graffiti counts
+
+```{r merge-counts}
+# Put both counts on the same row for each block, neighbourhood, and year.
+final_block_data <- crime_block |>
+  left_join(graffiti_block,
+            by = c("HUNDRED_BLOCK", "NEIGHBOURHOOD", "YEAR")) |>
+  mutate(
+    # Treat missing graffiti counts after the join as zero.
+    graffiti_count = replace_na(graffiti_count, 0),
+    log_be = log1p(be_count),
+    log_graffiti = log1p(graffiti_count),
+    # 1 if the block has any B&E that year; 0 otherwise.
+    any_be = as.integer(be_count > 0))
+
+# Construct block-year-period data for the day-night interaction model.
+final_block_time <- final_block_data |>
+  select(HUNDRED_BLOCK, NEIGHBOURHOOD, YEAR,
+         graffiti_count, log_graffiti, day_count, night_count) |>
+  pivot_longer(
+    cols = c(day_count, night_count),
+    names_to = "TIME",
+    values_to = "be_count"
+  ) |>
+  mutate(
+    TIME = factor(TIME, levels = c("day_count", "night_count"),
+                  labels = c("Day", "Night")),
+    log_be = log1p(be_count)
+  )
+```
+
+## Visualize the map
+
+We use these maps to show how the spatial matching works. In the yearly panels, circles show 150-metre buffers around the fixed block representative points, and black dots show graffiti locations from the same snapshot.
+
+The two maps below compare 2024 crime counts for each block (left) with graffiti totals inside its buffer (right). Darker blue means a higher count on each map's own scale. These maps show spatial patterns, not changes in graffiti over time.
+
+```{r map-by-year, fig.width=14, fig.height=8}
+# We show each year's buffers separately, using the same graffiti snapshot.
+ggplot() +
+  geom_sf(data = crime_buffers, fill = NA, linewidth = 0.2) +
+  geom_sf(data = graffiti_sf, size = 0.3, alpha = 0.5) +
+  facet_wrap(~ YEAR, ncol = 4) +
+  labs(subtitle = "Fixed block locations and the same graffiti snapshot are used in every year.") +
+  theme_minimal()
+```
+
+### Crime and nearby graffiti in 2024
+
+```{r crime-graffiti-maps-2024, fig.width=14, fig.height=6}
+# Use the merged counts and turn the 2024 representative locations into map points.
+map_2024 <- final_block_data |>
+  filter(YEAR == 2024) |>
+  st_as_sf(coords = c("X_centroid", "Y_centroid"), crs = 26910)
+
+buffers_2024 <- crime_buffers |>
+  filter(YEAR == 2024)
+
+# Left: annual crime counts for each block.
+crime_map <- ggplot() +
+  geom_sf(data = buffers_2024, fill = NA, colour = "grey85", linewidth = 0.2) +
+  geom_sf(data = map_2024, aes(colour = be_count), size = 1.5) +
+  scale_colour_gradient(low = "#c6dbef", high = "#08519c", name = "Break-ins",
+                        breaks = c(0, 1, 3, 5, 7, 10)) +
+  labs(title = "Commercial break-ins, 2024",
+       subtitle = "Annual count for each block") +
+  theme_minimal()
+
+# Right: graffiti in each buffer, using the same snapshot; zero counts stay in the map.
+graffiti_map <- ggplot() +
+  geom_sf(data = buffers_2024, fill = NA, colour = "grey85", linewidth = 0.2) +
+  geom_sf(data = map_2024, aes(colour = graffiti_count), size = 1.5) +
+  scale_colour_gradient(low = "#c6dbef", high = "#08519c", name = "Graffiti") +
+  labs(title = "Nearby graffiti (snapshot)",
+       subtitle = "Count within each block's 150-metre buffer") +
+  theme_minimal()
+
+patchwork::wrap_plots(crime_map, graffiti_map, ncol = 2)
+```
+
+## Summary of Statistics
+
+```{r summary-statistics}
+summary_vars <- final_block_data |>
+  select(be_count, graffiti_count, log_be, log_graffiti, any_be)
+
+summary_stats <- data.frame(
+  Variable = c("Annual commercial B&E count", "Graffiti count within 150m",
+               "log(1 + B&E count)", "log(1 + graffiti count)", "Any B&E"),
+  N = colSums(!is.na(summary_vars)),
+  Mean = colMeans(summary_vars, na.rm = TRUE),
+  SD = sapply(summary_vars, sd, na.rm = TRUE),
+  Min = sapply(summary_vars, min, na.rm = TRUE),
+  Max = sapply(summary_vars, max, na.rm = TRUE),
+  `% Zero` = 100 * colMeans(summary_vars == 0, na.rm = TRUE),
+  check.names = FALSE
+)
+
+kable(summary_stats, format = "html", digits = 3, row.names = FALSE,
+      table.attr = 'class="table table-striped"')
+```
+
+The analysis sample contains 20,643 block-year observations from 2018–2024, covering 2,949 unique blocks across 24 Vancouver neighbourhoods.
+
+## Model 1 — Baseline Level-Level OLS
+
+```{r model-level}
+model_level <- lm(be_count ~ graffiti_count, data = final_block_data)
+
+summary(model_level)
+```
+
+## Model 2 — Log-Log OLS
+
+```{r model-loglog}
+model_loglog <- lm(log_be ~ log_graffiti, data = final_block_data)
+
+summary(model_loglog)
+```
+
+## Model 3 — Log-Log OLS with Neighbourhood Fixed Effects
+
+```{r model-nbhd-fe}
+model_nbhd_fe <- lm(log_be ~ log_graffiti + factor(NEIGHBOURHOOD), 
+                    data = final_block_data)
+
+summary_nbhd_fe <- summary(model_nbhd_fe)
+# Hide fixed-effect coefficients in the output only.
+summary_nbhd_fe$coefficients <- summary_nbhd_fe$coefficients[
+  c("(Intercept)", "log_graffiti"), , drop = FALSE
+]
+summary_nbhd_fe
+```
+
+## Model 4 — Main Specification: Neighbourhood and Year Fixed Effects
+
+We begin with a level-level regression to establish a baseline relationship between graffiti and commercial break-ins. However, given the skewed distributions and substantial variation in both counts, we adopt a log-log specification to examine their relationship in relative rather than absolute terms, using log(1 + x) to retain observations with zero counts.
+
+We then introduce neighbourhood fixed effects to account for persistent differences across neighbourhoods, such as commercial density, socioeconomic conditions, and local crime environments, which may be associated with both graffiti and break-ins. Furthermore, our study period (2018–2024) spans the COVID-19 pandemic, during which business closures, changes in operating hours, and reduced pedestrian activity may have affected commercial break-ins. We therefore incorporate year fixed effects to account for common annual changes in crime. Model 4 serves as our main specification.
+
+```{r model-main}
+model_main <- lm(log_be ~ log_graffiti + factor(NEIGHBOURHOOD) + factor(YEAR),
+                 data = final_block_data)
+
+summary_main <- summary(model_main)
+# Hide fixed-effect coefficients in the output only.
+summary_main$coefficients <- summary_main$coefficients[
+  c("(Intercept)", "log_graffiti"), , drop = FALSE
+]
+summary_main
+```
+
+## Model 5 — Day–Night Interaction Model
+
+Differences in human activity, business operating hours, and surveillance may lead to different relationships between graffiti and commercial break-ins during the day and at night. We introduce an interaction between graffiti and time of day to examine whether the strength of this relationship differs across the two periods.
+
+```{r model-daynight}
+model_daynight <- lm(log_be ~ log_graffiti * TIME + factor(NEIGHBOURHOOD) + 
+                       factor(YEAR), data = final_block_time)
+
+summary_daynight <- summary(model_daynight)
+# Hide fixed-effect coefficients in the output only.
+summary_daynight$coefficients <- summary_daynight$coefficients[
+  c("(Intercept)", "log_graffiti", "TIMENight", "log_graffiti:TIMENight"), , drop = FALSE
+]
+summary_daynight
+```
+
+## Model 6 — Logistic Regression: Probability of Any Break-in
+
+While the previous models focus on the number of recorded break-ins, we also examine whether graffiti is associated with the occurrence of crime itself. We use logistic regression to investigate the relationship between graffiti and the probability of observing at least one commercial break-in in a block-year.
+
+```{r model-logit}
+model_logit <- glm(any_be ~ log_graffiti + factor(NEIGHBOURHOOD) + factor(YEAR),
+                   data = final_block_data, family = "binomial")
+
+summary_logit <- summary(model_logit)
+# Hide fixed-effect coefficients in the output only.
+summary_logit$coefficients <- summary_logit$coefficients[
+  c("(Intercept)", "log_graffiti"), , drop = FALSE
+]
+summary_logit
+```
+
+
+## Regression Results
+
+### Table 1 — Main OLS Specifications
+
+```{r main-results, results='asis'}
+modelsummary(
+  list("M1: Level-Level" = model_level,
+       "M2: Log-Log" = model_loglog,
+       "M3: Neighbourhood FE" = model_nbhd_fe,
+       "M4: Neighbourhood + Year FE" = model_main),
+  coef_map = c("graffiti_count" = "Graffiti count",
+               "log_graffiti" = "log(1 + graffiti)"),
+  gof_map = c("nobs", "r.squared", "adj.r.squared"),
+  add_rows = data.frame(
+    Term = c("Dependent variable", "Neighbourhood FE", "Year FE"),
+    M1 = c("Annual B&E count", "No", "No"),
+    M2 = c("log(1 + annual B&E)", "No", "No"),
+    M3 = c("log(1 + annual B&E)", "Yes", "No"),
+    M4 = c("log(1 + annual B&E)", "Yes", "Yes")
+  ),
+  fmt = 5,
+  stars = c("*" = 0.10, "**" = 0.05, "***" = 0.01),
+  output = "markdown"
+)
+```
+
+Ordinary standard errors are in parentheses. Tests use each OLS model's residual degrees of freedom.
+
+### Table 2 — Extension Models
+
+```{r extension-results, results='asis'}
+modelsummary(
+  list("M5: Day–Night OLS" = model_daynight,
+       "M6: Logistic" = model_logit),
+  coef_map = c("log_graffiti" = "log(1 + graffiti)",
+               "TIMENight" = "Night",
+               "log_graffiti:TIMENight" = "log(1 + graffiti) × Night"),
+  gof_map = c("nobs", "r.squared"),
+  add_rows = data.frame(
+    Term = c("Dependent variable", "Neighbourhood FE", "Year FE"),
+    M5 = c("log(1 + B&E in Day/Night)", "Yes", "Yes"),
+    M6 = c("Any B&E (0/1)", "Yes", "Yes")
+  ),
+  fmt = 5,
+  stars = c("*" = 0.10, "**" = 0.05, "***" = 0.01),
+  output = "markdown"
+)
+```
+
+Ordinary standard errors are in parentheses. Model 5 uses a t-test and Day as the reference period. Model 6 reports log-odds coefficients and uses a z-test, as in its original summary.
+
+### Day–Night slope test
+
+```{r daynight-test}
+# H0: the graffiti slopes are equal during Day and Night.
+# HA: the graffiti slopes differ.
+daynight_test <- summary_daynight$coefficients[
+  "log_graffiti:TIMENight", , drop = FALSE]
+daynight_test
+```
+
+## Visualization of Results
+
+```{r coefficient-plots, fig.width=9, fig.height=4.5}
+# Compare Models 2–4 using their ordinary 95% confidence intervals.
+ols_plot_data <- bind_rows(
+  "Log-Log OLS" = tidy(model_loglog, conf.int = TRUE),
+  "Neighbourhood FE" = tidy(model_nbhd_fe, conf.int = TRUE),
+  "Neighbourhood and Year FE" = tidy(model_main, conf.int = TRUE),
+  .id = "Model"
+) |>
+  filter(term == "log_graffiti") |>
+  mutate(Model = factor(Model, levels = c("Neighbourhood and Year FE",
+                                          "Neighbourhood FE", "Log-Log OLS")))
+
+ggplot(ols_plot_data, aes(x = Model, y = estimate)) +
+  geom_pointrange(aes(ymin = conf.low, ymax = conf.high), colour = "#08519c") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  coord_flip() +
+  labs(title = "Graffiti Coefficient across OLS Specifications",
+       subtitle = "95% confidence intervals using ordinary standard errors",
+       x = NULL, y = "Coefficient on log(1 + graffiti)") +
+  theme_minimal()
+
+# Night slope = Day slope + interaction; include covariance in its variance.
+vcov_daynight <- vcov(model_daynight)
+day_slope <- coef(model_daynight)["log_graffiti"]
+night_slope <- day_slope + coef(model_daynight)["log_graffiti:TIMENight"]
+day_variance <- vcov_daynight["log_graffiti", "log_graffiti"]
+night_variance <- day_variance +
+  vcov_daynight["log_graffiti:TIMENight", "log_graffiti:TIMENight"] +
+  2 * vcov_daynight["log_graffiti", "log_graffiti:TIMENight"]
+t_critical <- qt(0.975, df = df.residual(model_daynight))
+
+slope_plot_data <- data.frame(
+  TIME = factor(c("Day", "Night"), levels = c("Night", "Day")),
+  estimate = c(day_slope, night_slope),
+  SE = sqrt(c(day_variance, night_variance))
+) |>
+  mutate(lower = estimate - t_critical * SE,
+         upper = estimate + t_critical * SE)
+
+ggplot(slope_plot_data, aes(x = TIME, y = estimate)) +
+  geom_pointrange(aes(ymin = lower, ymax = upper), colour = "#08519c") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  coord_flip() +
+  labs(title = "Estimated Graffiti Slopes by Time of Day",
+       subtitle = "95% confidence intervals using ordinary standard errors",
+       x = NULL, y = "Slope on log(1 + graffiti)") +
+  theme_minimal()
+```
+
+## Specification Check
+
+To assess the validity of our regression specifications, we first compare the residual plots of the level-level and log-log models to examine whether the log transformation improves the distribution of residuals. We then conduct a more comprehensive diagnostic assessment of the main specification, focusing on linearity, normality, heteroskedasticity, and potentially influential observations. Based on the visual evidence, we use a simplified version of White's test, based on the auxiliary regression F-test, to assess heteroskedasticity and Cook's distance to evaluate potentially influential observations.
+
+```{r diagnostics-m1, fig.width=10, fig.height=5, out.width="100%"}
+# Model 1: Level-Level OLS
+par(mfrow = c(1, 2))
+plot(model_level, which = c(1, 2))
+```
+
+```{r diagnostics-m2, fig.width=10, fig.height=5, out.width="100%"}
+# Model 2: Log-Log OLS
+par(mfrow = c(1, 2))
+plot(model_loglog, which = c(1, 2))
+```
+
+```{r diagnostics-m4, fig.width=10, fig.height=8, out.width="100%"}
+# Model 4: Main Specification
+par(mfrow = c(2, 2))
+plot(model_main, which = c(1, 2, 3, 5))
+```
+
+```{r diagnostics}
+# Simplified White's test based on the auxiliary regression F-test.
+# H0: Both auxiliary regression slopes are zero.
+y_hat <- fitted(model_main)
+res_sq <- residuals(model_main)^2
+
+white <- lm(res_sq ~ y_hat + I(y_hat^2))
+summary(white)
+
+# Cook's Distance: identify potentially influential observations
+max(cooks.distance(model_main))
+```
+
+## Adjustment for Error Structure
+
+The specification checks indicate evidence of heteroskedasticity. The maximum Cook's distance is approximately 0.006145, suggesting limited individual influence on the overall regression fit, although this does not rule out all potentially influential observations. Therefore, rather than removing observations or modifying the model specification, we focus on adjusting the estimation of standard errors. Neighbourhood-level clustering accounts for potential error correlation across observations within the same neighbourhood, including repeated observations of the same block. By comparing ordinary, heteroskedasticity-robust, and neighbourhood-clustered standard errors, we assess whether the statistical significance of our main coefficient is sensitive to different assumptions about the error structure.
+
+```{r}
+# Ordinary, robust and clustered covariance matrices
+vcov_robust <- vcovHC(model_main, type = "HC1")
+vcov_clustered <- vcovCL(model_main,
+                         cluster = ~ NEIGHBOURHOOD,
+                         type = "HC1")
+
+# Compare inference for the main specification
+# Use G - 1 degrees of freedom for clustered inference.
+df_cluster <- n_distinct(final_block_data$NEIGHBOURHOOD) - 1
+
+se_comparison <- rbind(
+  Ordinary = coeftest(model_main)["log_graffiti", ],
+  Robust = coeftest(model_main, vcov. = vcov_robust)["log_graffiti", ],
+  Clustered = coeftest(model_main, vcov. = vcov_clustered,
+                       df = df_cluster)["log_graffiti", ]
+  )
+
+se_comparison |>
+  as.data.frame() |>
+  mutate(`Pr(>|t|)` = formatC(`Pr(>|t|)`, format = "e", digits = 3)) |>
+  kable(digits = 6,
+        caption = "Standard error comparison for the main specification")
+```
+
+## Conclusion and Limitations
+
+The regression results consistently show a positive relationship between nearby graffiti and commercial break-ins in Vancouver. In the preferred specification, the estimated coefficient on log(1 + graffiti) is approximately 0.0475 and remains statistically significant after adjusting for heteroskedasticity and potential within-neighbourhood error correlation. However, the R² of approximately 0.099 indicates that substantial variation in commercial break-ins remains unexplained.
+
+The alternative analyses provide further insights into this relationship. The estimated graffiti coefficients for daytime and nighttime incidents are approximately 0.0224 and 0.0359, respectively, suggesting a stronger association at night. The logistic regression also indicates that blocks with more nearby graffiti are more likely to experience at least one commercial break-in. These extension results are based on ordinary standard errors.
+
+Overall, the findings highlight both the value and the limitations of using graffiti as an environmental indicator of local crime. Given the time-invariant graffiti measurements, restricted sample coverage, and potential omitted variables, the results should be interpreted as a spatial association rather than a causal effect. Graffiti provides statistically meaningful information about local crime patterns but should not be treated as a standalone indicator of commercial break-in risk.
